@@ -1,9 +1,19 @@
 import { CliffWall, ElevationLevel, ElevationPlateau, RampDefinition } from './types';
 
+export interface ObstacleLike {
+  x: number;
+  y: number;
+  rx: number;
+  ry: number;
+  angle: number;
+  propKind?: 'mesa' | 'peak' | 'boulderPile';
+}
+
 export interface ElevationStateLike {
   elevations?: ReadonlyArray<ElevationPlateau>;
   ramps?: ReadonlyArray<RampDefinition>;
   cliffWalls?: ReadonlyArray<CliffWall>;
+  obstacles?: ReadonlyArray<ObstacleLike>;
 }
 
 export function distToSegment(
@@ -348,3 +358,182 @@ export function mirrorQuadPoint(
     { x, y: h - y, signX: 1, signY: -1 },
   ];
 }
+
+/**
+ * Exact segment-vs-circle intersection parameter range [tEnter, tExit] on t in [0, 1].
+ * Returns null if the segment misses the circle.
+ */
+function segmentUnitCircleHit(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): { tEnter: number; tExit: number } | null {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const a = dx * dx + dy * dy;
+  if (a < 1e-6) {
+    return ax * ax + ay * ay <= 1 ? { tEnter: 0, tExit: 0 } : null;
+  }
+  const b = 2 * (ax * dx + ay * dy);
+  const c = ax * ax + ay * ay - 1;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const s = Math.sqrt(disc);
+  const t0 = (-b - s) / (2 * a);
+  const t1 = (-b + s) / (2 * a);
+  if (t1 < 0 || t0 > 1) return null;
+  return { tEnter: Math.max(0, t0), tExit: Math.min(1, t1) };
+}
+
+/** Returns true if a segment (x1,y1)->(x2,y2) enters an obstacle's blocking core and continues past its far side. */
+function doesObstacleBlockRay(
+  obs: ObstacleLike,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  const rx = obs.rx * 0.86;
+  const ry = obs.ry * 0.86;
+  if (rx <= 1 || ry <= 1) return false;
+  const cos = Math.cos(-obs.angle);
+  const sin = Math.sin(-obs.angle);
+
+  const d1x = x1 - obs.x;
+  const d1y = y1 - obs.y;
+  const d2x = x2 - obs.x;
+  const d2y = y2 - obs.y;
+
+  const ax = (d1x * cos - d1y * sin) / rx;
+  const ay = (d1x * sin + d1y * cos) / ry;
+  const bx = (d2x * cos - d2y * sin) / rx;
+  const by = (d2x * sin + d2y * cos) / ry;
+
+  const hit = segmentUnitCircleHit(ax, ay, bx, by);
+  if (!hit) return false;
+  // Viewer sees the obstacle's near rock face & rim; only block points strictly behind/deep through it
+  const targetInsideDeep = bx * bx + by * by < 0.42;
+  if (targetInsideDeep) return true;
+  if (hit.tExit < 0.99 && hit.tEnter > 0.01) return true;
+  // Even if viewer stands right beside the rock, block rays traveling far across to the opposite side
+  if (hit.tEnter <= 0.01 && hit.tExit < 0.94) return true;
+  return false;
+}
+
+/** Returns true if a cliff wall segment blocks line of sight between viewer (x1,y1) and target (x2,y2). */
+function doesCliffWallBlockRay(
+  w: CliffWall,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  segDist: number
+): boolean {
+  const coreRadius = w.thickness * 0.34;
+  // Quick AABB rejection
+  const pad = coreRadius + 4;
+  const minWx = Math.min(w.x1, w.x2) - pad;
+  const maxWx = Math.max(w.x1, w.x2) + pad;
+  const minWy = Math.min(w.y1, w.y2) - pad;
+  const maxWy = Math.max(w.y1, w.y2) + pad;
+  if (Math.max(x1, x2) < minWx || Math.min(x1, x2) > maxWx || Math.max(y1, y2) < minWy || Math.min(y1, y2) > maxWy) {
+    return false;
+  }
+
+  // Step along ray inside the wall's bbox using coarse-to-fine checks; fast and guarantees wall face stays visible
+  const steps = Math.max(3, Math.ceil(segDist / 16));
+  let enteredAt = -1;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const px = x1 + (x2 - x1) * t;
+    const py = y1 + (y2 - y1) * t;
+    const d = distToSegment(px, py, w.x1, w.y1, w.x2, w.y2).dist;
+    if (d <= coreRadius) {
+      if (enteredAt < 0) enteredAt = t;
+    } else if (enteredAt >= 0) {
+      // Ray passed THROUGH the cliff wall core and emerged on the far side -> blocked!
+      return true;
+    }
+  }
+  // If target itself sits deep past the near face of the wall, block it so only the front lip shows
+  if (enteredAt >= 0) {
+    const dEnter = (1 - enteredAt) * segDist;
+    if (dEnter > Math.min(w.thickness * 0.42, 24)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Shared obstruction-aware Line-of-Sight check used by fog of war, AI perception, and combat.
+ * - Flying viewers bypass all cliffs, ridges, peaks, mesas, and boulder piles.
+ * - Ground viewers standing next to a cliff wall/ridge/boulder see the front face & narrow top lip, never beyond.
+ * - High-ground viewers (elevation >= 1) see cleanly down onto low ground (elevation 0) and across same-height ground.
+ * - Low-ground viewers (elevation === 0) cannot see deep onto or over a high-ground plateau (only ~22px lip).
+ */
+export function hasLineOfSight(
+  state: ElevationStateLike,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  isFlying = false
+): boolean {
+  if (isFlying) return true;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const segDist = Math.hypot(dx, dy);
+  if (segDist < 12) return true;
+
+  // 1. Tall impassable cliff walls block ALL ground units regardless of elevation
+  const walls = state.cliffWalls;
+  if (walls && walls.length > 0) {
+    for (let i = 0; i < walls.length; i++) {
+      if (doesCliffWallBlockRay(walls[i], x1, y1, x2, y2, segDist)) {
+        return false;
+      }
+    }
+  }
+
+  // 2. Large impassable boulder piles, pointed peaks, and stepped rocky outcrops block LoS around & through them
+  const obstacles = state.obstacles;
+  if (obstacles && obstacles.length > 0) {
+    for (let i = 0; i < obstacles.length; i++) {
+      if (doesObstacleBlockRay(obstacles[i], x1, y1, x2, y2)) {
+        return false;
+      }
+    }
+  }
+
+  // 3. High-ground plateaus block low-ground viewers looking up onto / across the plateau
+  const plateaus = state.elevations;
+  if (plateaus && plateaus.length > 0) {
+    const viewerElev = getElevationAt(state, x1, y1);
+    if (viewerElev === 0) {
+      const lipAllowance = 22;
+      // Direct check on target point first (fastest rejection)
+      for (let i = 0; i < plateaus.length; i++) {
+        if (sdRoundedRect(x2, y2, plateaus[i]) < -lipAllowance) {
+          return false;
+        }
+      }
+      // Sample intermediate points so low-ground units cannot see across the far side of a plateau
+      const steps = Math.max(2, Math.ceil(segDist / 24));
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const px = x1 + dx * t;
+        const py = y1 + dy * t;
+        for (let i = 0; i < plateaus.length; i++) {
+          if (sdRoundedRect(px, py, plateaus[i]) < -lipAllowance) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  return true;
+}
+

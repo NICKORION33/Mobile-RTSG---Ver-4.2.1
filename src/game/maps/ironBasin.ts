@@ -245,18 +245,32 @@ const roads: MapRoadCurve[] = [
   },
 ];
 
-// Tactical rocky canyon mesas placed in open mid-map lanes (clear of plateaus, pocket walls, roads, bridges, and bases)
+// Tactical rocky raised peaks, stepped mossy outcrops & impassable boulder piles
+// (path diverters + line-of-sight blockers; strictly clear of plateaus, pocket walls, roads, bridges, and bases)
 const mesas: MapMesaDef[] = [];
-const mesaQuad: ReadonlyArray<{ x: number; y: number; rx: number; ry: number; angle: number; seed: number }> = [
-  { x: 1580, y: 1340, rx: 98, ry: 58, angle: -0.32, seed: 11 },
-  { x: 460, y: 1920, rx: 86, ry: 54, angle: 0.24, seed: 37 },
+const mesaQuad: ReadonlyArray<{
+  x: number;
+  y: number;
+  rx: number;
+  ry: number;
+  angle: number;
+  seed: number;
+  propKind: 'peak' | 'mesa' | 'boulderPile';
+  topVariant: number;
+}> = [
+  { x: 1580, y: 1340, rx: 102, ry: 62, angle: -0.32, seed: 11, propKind: 'peak', topVariant: 0 },
+  { x: 460, y: 1920, rx: 90, ry: 58, angle: 0.24, seed: 37, propKind: 'mesa', topVariant: 1 },
+  { x: 1220, y: 1420, rx: 66, ry: 54, angle: 0.45, seed: 53, propKind: 'boulderPile', topVariant: 0 },
+  { x: 1680, y: 1700, rx: 72, ry: 56, angle: -0.18, seed: 71, propKind: 'boulderPile', topVariant: 1 },
+  { x: 1260, y: 1740, rx: 64, ry: 50, angle: 0.55, seed: 89, propKind: 'boulderPile', topVariant: 2 },
+  { x: 250, y: 1720, rx: 62, ry: 48, angle: 0.22, seed: 107, propKind: 'peak', topVariant: 2 },
 ];
 for (const m of mesaQuad) {
   mesas.push(
-    { x: m.x, y: m.y, rx: m.rx, ry: m.ry, angle: m.angle, seed: m.seed },
-    { x: HIGHLAND_MAP_WIDTH - m.x, y: m.y, rx: m.rx, ry: m.ry, angle: -m.angle, seed: m.seed + 13 },
-    { x: HIGHLAND_MAP_WIDTH - m.x, y: HIGHLAND_MAP_HEIGHT - m.y, rx: m.rx, ry: m.ry, angle: m.angle, seed: m.seed + 29 },
-    { x: m.x, y: HIGHLAND_MAP_HEIGHT - m.y, rx: m.rx, ry: m.ry, angle: -m.angle, seed: m.seed + 47 }
+    { x: m.x, y: m.y, rx: m.rx, ry: m.ry, angle: m.angle, seed: m.seed, propKind: m.propKind, topVariant: m.topVariant },
+    { x: HIGHLAND_MAP_WIDTH - m.x, y: m.y, rx: m.rx, ry: m.ry, angle: -m.angle, seed: m.seed + 13, propKind: m.propKind, topVariant: (m.topVariant + 1) % 3 },
+    { x: HIGHLAND_MAP_WIDTH - m.x, y: HIGHLAND_MAP_HEIGHT - m.y, rx: m.rx, ry: m.ry, angle: m.angle, seed: m.seed + 29, propKind: m.propKind, topVariant: (m.topVariant + 2) % 3 },
+    { x: m.x, y: HIGHLAND_MAP_HEIGHT - m.y, rx: m.rx, ry: m.ry, angle: -m.angle, seed: m.seed + 47, propKind: m.propKind, topVariant: m.topVariant }
   );
 }
 

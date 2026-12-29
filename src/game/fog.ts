@@ -4,11 +4,13 @@ import {
   FOG_LINGER_SECONDS,
   FactionId,
   GameState,
+  HIGH_GROUND_SIGHT_BONUS,
   SIEGE_SIGHT_MULT,
   UNIT_SPECS,
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from './types';
+import { getElevationAt, hasLineOfSight } from './maps/elevation';
 
 export const FOG_UNEXPLORED = 0;
 export const FOG_EXPLORED = 1;
@@ -43,14 +45,29 @@ export function resetFogGrid(fog: FogGrid): void {
   fog.lastSeenTime.fill(-999);
 }
 
-function revealCircle(fog: FogGrid, wx: number, wy: number, radius: number, nowTime: number): void {
+function revealVisibleArea(
+  fog: FogGrid,
+  state: GameState,
+  wx: number,
+  wy: number,
+  baseRadius: number,
+  nowTime: number,
+  isFlying: boolean,
+  allowHighGroundBonus: boolean,
+  ignoreObstructions = false
+): void {
   const cellW = WORLD_WIDTH / fog.cols;
   const cellH = WORLD_HEIGHT / fog.rows;
-  const minC = Math.max(0, Math.floor((wx - radius) / cellW));
-  const maxC = Math.min(fog.cols - 1, Math.floor((wx + radius) / cellW));
-  const minR = Math.max(0, Math.floor((wy - radius) / cellH));
-  const maxR = Math.min(fog.rows - 1, Math.floor((wy + radius) / cellH));
-  const r2 = radius * radius;
+  const viewerElev = isFlying ? 1 : getElevationAt(state, wx, wy);
+  const hasHgBonus = allowHighGroundBonus && !isFlying && viewerElev >= 1;
+  const maxRadius = hasHgBonus ? baseRadius + HIGH_GROUND_SIGHT_BONUS : baseRadius;
+
+  const minC = Math.max(0, Math.floor((wx - maxRadius) / cellW));
+  const maxC = Math.min(fog.cols - 1, Math.floor((wx + maxRadius) / cellW));
+  const minR = Math.max(0, Math.floor((wy - maxRadius) / cellH));
+  const maxR = Math.min(fog.rows - 1, Math.floor((wy + maxRadius) / cellH));
+  const baseR2 = baseRadius * baseRadius;
+  const maxR2 = maxRadius * maxRadius;
 
   for (let r = minR; r <= maxR; r++) {
     const cy = (r + 0.5) * cellH;
@@ -60,11 +77,18 @@ function revealCircle(fog: FogGrid, wx: number, wy: number, radius: number, nowT
     for (let c = minC; c <= maxC; c++) {
       const cx = (c + 0.5) * cellW;
       const dx = cx - wx;
-      if (dx * dx + dy2 <= r2) {
-        const idx = rowOff + c;
-        fog.cells[idx] = FOG_VISIBLE;
-        fog.lastSeenTime[idx] = nowTime;
+      const d2 = dx * dx + dy2;
+      if (d2 > maxR2) continue;
+      if (d2 > baseR2) {
+        // High-ground bonus applies strictly when looking down onto lower ground
+        if (!hasHgBonus || getElevationAt(state, cx, cy) >= viewerElev) continue;
       }
+      if (!ignoreObstructions && !isFlying && !hasLineOfSight(state, wx, wy, cx, cy, false)) {
+        continue;
+      }
+      const idx = rowOff + c;
+      fog.cells[idx] = FOG_VISIBLE;
+      fog.lastSeenTime[idx] = nowTime;
     }
   }
 }
@@ -78,10 +102,10 @@ export function updateFogGrid(
   const cells = fog.cells;
   const seen = fog.lastSeenTime;
 
-  // Stamp live vision first so currently observed cells refresh their timestamp
+  // Buildings always grant a modest vision halo around themselves so owned bases stay visible
   for (const b of state.buildings) {
     if (b.faction !== faction) continue;
-    const sight =
+    const baseSight =
       b.kind === 'command'
         ? CC_VISION_RADIUS
         : b.kind === 'turret' || b.kind === 'aa'
@@ -95,19 +119,22 @@ export function updateFogGrid(
                 : b.kind === 'heliport'
                   ? 310
                   : 230;
-    revealCircle(fog, b.x, b.y, b.complete ? sight : sight * 0.72, nowTime);
+    const sight = b.complete ? baseSight : baseSight * 0.72;
+    revealVisibleArea(fog, state, b.x, b.y, sight, nowTime, false, true, false);
+    // Modest guaranteed self-halo so the structure silhouette itself is never hidden behind its own cliff edge
+    revealVisibleArea(fog, state, b.x, b.y, BUILDING_SPECS[b.kind].radius + 48, nowTime, true, false, true);
   }
 
   for (const u of state.units) {
     if (u.faction !== faction) continue;
-    const baseSight = UNIT_SPECS[u.kind].sight;
-    const sight = u.kind === 'siege' && u.siegeMode === 'siege' ? baseSight * SIEGE_SIGHT_MULT : baseSight;
-    revealCircle(fog, u.x, u.y, sight, nowTime);
+    const spec = UNIT_SPECS[u.kind];
+    const sight = u.kind === 'siege' && u.siegeMode === 'siege' ? spec.sight * SIEGE_SIGHT_MULT : spec.sight;
+    revealVisibleArea(fog, state, u.x, u.y, sight, nowTime, Boolean(spec.isFlying), true, false);
   }
 
   for (const scan of state.satScans) {
     if (scan.faction !== faction || scan.timer <= 0) continue;
-    revealCircle(fog, scan.x, scan.y, scan.radius, nowTime);
+    revealVisibleArea(fog, state, scan.x, scan.y, scan.radius, nowTime, true, false, true);
   }
 
   // Only return a cell to FOG_EXPLORED once FOG_LINGER_SECONDS (1.0s) has elapsed since last observation

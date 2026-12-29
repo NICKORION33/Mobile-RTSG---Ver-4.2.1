@@ -31,6 +31,14 @@ export interface KnownEnemyBuilding {
   kind: BuildingKind;
 }
 
+export interface KnownResourceNode {
+  id: number;
+  kind: 'ore' | 'gas';
+  x: number;
+  y: number;
+  amount: number;
+}
+
 export interface AiProfile {
   decisionInterval: number;
   maxBases: number;
@@ -168,6 +176,7 @@ export interface AiMemory {
   nextScanTime: number;
   scoutedSites: Set<number>;
   knownEnemyBuildings: Map<number, KnownEnemyBuilding>;
+  knownResources: Map<number, KnownResourceNode>;
   enemyBasePos: { x: number; y: number } | null;
   activeScoutId: number | null;
   scoutTargetSiteId: number | null;
@@ -186,6 +195,7 @@ export function createAiMemory(difficulty: Difficulty): AiMemory {
     nextScanTime: 10,
     scoutedSites: new Set<number>(),
     knownEnemyBuildings: new Map<number, KnownEnemyBuilding>(),
+    knownResources: new Map<number, KnownResourceNode>(),
     enemyBasePos: null,
     activeScoutId: null,
     scoutTargetSiteId: null,
@@ -216,6 +226,19 @@ function updateVisionMemory(
         x: b.x,
         y: b.y,
         kind: b.kind,
+      });
+    }
+  }
+
+  // Record visually confirmed resource nodes (last-seen snapshot; AI never knows unseen resource amounts!)
+  for (const r of state.resources) {
+    if (isPointVisibleToFaction(state, faction, r.x, r.y)) {
+      memory.knownResources.set(r.id, {
+        id: r.id,
+        kind: r.kind,
+        x: r.x,
+        y: r.y,
+        amount: r.amount,
       });
     }
   }
@@ -360,8 +383,13 @@ export function runAiTick(
   const nearNodeIds = new Set<number>();
   const underSatNodes: Array<{ id: number; kind: 'ore' | 'gas'; x: number; y: number; ccX: number; ccY: number; assigned: number; cap: number }> = [];
 
+  const knownResourceIds = new Set<number>();
+  for (const r of memory.knownResources.values()) {
+    if (r.amount > 0) knownResourceIds.add(r.id);
+  }
+
   for (const cc of myCcs) {
-    for (const r of state.resources) {
+    for (const r of memory.knownResources.values()) {
       if (r.amount <= 0 || nearNodeIds.has(r.id)) continue;
       if (Math.hypot(r.x - cc.x, r.y - cc.y) <= 480) {
         nearNodeIds.add(r.id);
@@ -443,7 +471,8 @@ export function runAiTick(
         w.x,
         w.y,
         primaryKind === 'gas' ? profile.maxGasWorkersPerVent : getMaxWorkersForResource(primaryKind),
-        w.id
+        w.id,
+        knownResourceIds
       ) ??
       findBestUnderSaturatedResource(
         state,
@@ -452,7 +481,8 @@ export function runAiTick(
         w.x,
         w.y,
         fallbackKind === 'gas' ? profile.maxGasWorkersPerVent : getMaxWorkersForResource(fallbackKind),
-        w.id
+        w.id,
+        knownResourceIds
       );
 
     if (targetRes) {
@@ -540,7 +570,7 @@ export function runAiTick(
         memory.scoutTargetSiteId = null;
         if (scout.kind === 'worker') {
           memory.activeScoutId = null;
-          const res = findBestUnderSaturatedResource(state, faction, 'ore', scout.x, scout.y, getMaxWorkersForResource('ore'), scout.id);
+          const res = findBestUnderSaturatedResource(state, faction, 'ore', scout.x, scout.y, getMaxWorkersForResource('ore'), scout.id, knownResourceIds);
           if (res) {
             applyCommand(state, faction, { type: 'gather', unitIds: [scout.id], resourceId: res.id }, events);
           }
@@ -630,7 +660,7 @@ export function runAiTick(
         (eb) => Math.hypot(eb.x - site.x, eb.y - site.y) < 420
       );
       if (enemyHere) return false;
-      const hasOreLeft = state.resources.some(
+      const hasOreLeft = [...memory.knownResources.values()].some(
         (r) => r.amount > 0 && r.kind === 'ore' && Math.hypot(r.x - site.x, r.y - site.y) < 460
       );
       return hasOreLeft;
@@ -820,7 +850,10 @@ export function runAiTick(
   // 12. Base defense: pull combat units to defend any owned Command Center under threat (throttled to avoid mass repaths)
   for (const cc of myCcs) {
     const threat = state.units.find(
-      (u) => u.faction !== faction && Math.hypot(u.x - cc.x, u.y - cc.y) < 540
+      (u) =>
+        u.faction !== faction &&
+        Math.hypot(u.x - cc.x, u.y - cc.y) < 540 &&
+        isPointVisibleToFaction(state, faction, u.x, u.y)
     );
     if (threat && myCombat.length > 0) {
       const movedFar =

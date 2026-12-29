@@ -22,6 +22,12 @@ import gasGeyserUrl from '../assets/images/gas_geyser_vent_1798315290194.jpg';
 import turretUrl from '../assets/images/sprite_defense_turret_v2_1798473488820.jpg';
 import aaUrl from '../assets/images/sprite_aa_battery_v2_1798473489196.jpg';
 import advResearchUrl from '../assets/images/sprite_adv_research_v2_1798473488380.jpg';
+import terrainPeakRidgeUrl from '../assets/images/terrain_peak_ridge_v1_1798513828736.jpg';
+import terrainMesaMossUrl from '../assets/images/terrain_mesa_moss_v1_1798513829151.jpg';
+import terrainBoulderPileUrl from '../assets/images/terrain_boulder_pile_v1_1798513830074.jpg';
+import terrainGrassTallUrl from '../assets/images/terrain_grass_tall_v1_1798513830697.jpg';
+import terrainWildflowersUrl from '../assets/images/terrain_wildflowers_v1_1798513830865.jpg';
+import terrainShrubMossUrl from '../assets/images/terrain_shrub_moss_v1_1798513830527.jpg';
 import type { FactionId } from './types';
 
 export type SpriteKey =
@@ -52,7 +58,13 @@ export type EnvSpriteKey =
   | 'treePine'
   | 'treeSageOak'
   | 'treeCypress'
-  | 'gasGeyser';
+  | 'gasGeyser'
+  | 'terrainPeakRidge'
+  | 'terrainMesaMoss'
+  | 'terrainBoulderPile'
+  | 'terrainGrassTall'
+  | 'terrainWildflowers'
+  | 'terrainShrubMoss';
 
 interface SpriteSpec {
   url: string;
@@ -97,6 +109,12 @@ const ENV_SPRITE_SPECS: Record<EnvSpriteKey, EnvSpriteSpec> = {
   treeSageOak: { url: treeOakUrl, targetMaxDim: 288, tint: { r: 176, g: 158, b: 84, strength: 0.28 } },
   treeCypress: { url: treePineUrl, targetMaxDim: 288, tint: { r: 42, g: 92, b: 78, strength: 0.3 } },
   gasGeyser: { url: gasGeyserUrl, targetMaxDim: 288 },
+  terrainPeakRidge: { url: terrainPeakRidgeUrl, targetMaxDim: 384 },
+  terrainMesaMoss: { url: terrainMesaMossUrl, targetMaxDim: 384 },
+  terrainBoulderPile: { url: terrainBoulderPileUrl, targetMaxDim: 320 },
+  terrainGrassTall: { url: terrainGrassTallUrl, targetMaxDim: 256 },
+  terrainWildflowers: { url: terrainWildflowersUrl, targetMaxDim: 256 },
+  terrainShrubMoss: { url: terrainShrubMossUrl, targetMaxDim: 224 },
 };
 
 export interface SpritePair {
@@ -166,6 +184,32 @@ function chromaKeyMagenta(
   const hardCut = envMode ? 88 : 105;
   const softStart = envMode ? 24 : 36;
 
+  // Sample average corner color so muted magenta backgrounds (e.g. #b83080) key out cleanly in envMode
+  let bgR = 255;
+  let bgG = 0;
+  let bgB = 255;
+  let useCornerBg = false;
+  if (envMode) {
+    const corners = [
+      0,
+      (srcSize - 1) * 4,
+      (srcSize - 1) * srcSize * 4,
+      ((srcSize - 1) * srcSize + (srcSize - 1)) * 4,
+    ];
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    for (const ci of corners) {
+      sr += d[ci];
+      sg += d[ci + 1];
+      sb += d[ci + 2];
+    }
+    bgR = sr / 4;
+    bgG = sg / 4;
+    bgB = sb / 4;
+    useCornerBg = Math.min(bgR, bgB) - bgG > 48;
+  }
+
   for (let y = 0; y < srcSize; y++) {
     for (let x = 0; x < srcSize; x++) {
       const i = (y * srcSize + x) * 4;
@@ -174,13 +218,18 @@ function chromaKeyMagenta(
       const b = d[i + 2];
 
       const magentaScore = Math.min(r, b) - g;
-      if (magentaScore >= hardCut && r > 110 && b > 110) {
+      const cornerDist = useCornerBg
+        ? Math.hypot(r - bgR, g - bgG, b - bgB)
+        : 999;
+      if ((magentaScore >= hardCut && r > 110 && b > 110) || (useCornerBg && cornerDist < 54 && magentaScore > 36)) {
         d[i + 3] = 0;
         continue;
       }
 
-      if (magentaScore > softStart && r > 78 && b > 78) {
-        const t = Math.min(1, (magentaScore - softStart) / (hardCut - softStart));
+      if ((magentaScore > softStart && r > 78 && b > 78) || (useCornerBg && cornerDist < 92 && magentaScore > 20)) {
+        const tMag = Math.min(1, Math.max(0, (magentaScore - softStart) / (hardCut - softStart)));
+        const tBg = useCornerBg ? Math.min(1, Math.max(0, (92 - cornerDist) / 38)) : 0;
+        const t = Math.max(tMag, tBg);
         const alpha = Math.round((1 - t) * 255);
         d[i + 3] = alpha;
         // Neutralize pink/magenta fringe into subtle neutral-dark edge tone
@@ -398,6 +447,12 @@ class SpriteBank {
     loadEnv(treeOakUrl, ['treeOak', 'treeSageOak']);
     loadEnv(treePineUrl, ['treePine', 'treeCypress']);
     loadEnv(gasGeyserUrl, ['gasGeyser']);
+    loadEnv(terrainPeakRidgeUrl, ['terrainPeakRidge']);
+    loadEnv(terrainMesaMossUrl, ['terrainMesaMoss']);
+    loadEnv(terrainBoulderPileUrl, ['terrainBoulderPile']);
+    loadEnv(terrainGrassTallUrl, ['terrainGrassTall']);
+    loadEnv(terrainWildflowersUrl, ['terrainWildflowers']);
+    loadEnv(terrainShrubMossUrl, ['terrainShrubMoss']);
   }
 
   subscribe(cb: () => void): () => void {

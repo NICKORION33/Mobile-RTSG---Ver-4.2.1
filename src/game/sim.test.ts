@@ -837,10 +837,10 @@ test('explicit move order ignores nearby enemies until reaching destination, the
 
 test('attackTarget stops as idle after destroying target and auto-engages nearby enemy', () => {
   const state = createInitialState('P1', 'P2', [3, 1]);
-  const tank = spawnUnit(state, 0, 'tank', 960, 920);
-  const primary = spawnBuilding(state, 1, 'depot', 1050, 920, true);
+  const tank = spawnUnit(state, 0, 'tank', 960, 1180);
+  const primary = spawnBuilding(state, 1, 'depot', 1050, 1180, true);
   primary.hp = 10;
-  const secondary = spawnBuilding(state, 1, 'depot', 1120, 960, true);
+  const secondary = spawnBuilding(state, 1, 'depot', 1120, 1220, true);
 
   applyCommand(state, 0, { type: 'attackTarget', unitIds: [tank.id], targetId: primary.id });
   advanceSeconds(state, 0.6);
@@ -1957,17 +1957,20 @@ test('each base ore cluster has 5 touching 1-tile patches (5x1440=7200) capped a
     unitIds: oreWorkers.map((w) => w.id),
     resourceId: targetOre.id,
   });
-  assert.ok(
-    countAssignedGatherers(state, targetOre.id, 0) <= MAX_WORKERS_PER_NODE,
-    'Extra workers must spread off a saturated 1-tile ore patch onto adjacent tiles'
+  assert.equal(
+    countAssignedGatherers(state, targetOre.id, 0),
+    5,
+    'Extra workers must wait at the assigned ore patch instead of auto-redirecting across the map'
   );
   advanceSeconds(state, 1.5);
-  for (const r of [...cornerOres, ...cornerGases]) {
-    assert.ok(
-      countActivelyMining(state, r.id) <= MAX_WORKERS_PER_NODE,
-      `Node ${r.id} exceeded max active miners (${MAX_WORKERS_PER_NODE})`
-    );
-  }
+  assert.ok(
+    countActivelyMining(state, targetOre.id) <= MAX_WORKERS_PER_NODE,
+    `Node ${targetOre.id} exceeded max active miners (${MAX_WORKERS_PER_NODE})`
+  );
+  assert.ok(
+    oreWorkers.filter((w) => w.order === 'gather' && w.targetId === targetOre.id && !w.isMining).length >= 3,
+    'Excess workers above 2 must wait their turn beside the saturated ore patch'
+  );
 });
 
 test('double-clicking siege units selects only matching sieged or mobile units', () => {
@@ -2030,6 +2033,9 @@ test('upgraded AI scouts corners without maphack, expands CCs, builds tech, and 
   state.players[1].ore = 2500;
   state.players[1].gas = 1200;
   for (const site of BASE_SITES) mem.scoutedSites.add(site.id);
+  for (const r of state.resources) {
+    mem.knownResources.set(r.id, { id: r.id, kind: r.kind, x: r.x, y: r.y, amount: r.amount });
+  }
   mem.nextExpandTime = 0;
 
   for (let i = 0; i < 8; i++) {

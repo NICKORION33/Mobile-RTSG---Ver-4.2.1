@@ -274,6 +274,8 @@ export function computeEdgeScrollVector(
 export const WORLD_WIDTH = 4000;
 export const WORLD_HEIGHT = 4000;
 export const GRID_SIZE = 40;
+export const HIGH_GROUND_SIGHT_BONUS = GRID_SIZE * 2; // +2 tiles (+80px) vision when viewing from high ground
+export const HIGH_GROUND_ATTACK_BONUS = GRID_SIZE; // +1 tile (+40px) attack range when firing from high ground onto low ground
 export const ORE_TILE_RADIUS = 20; // 1 tile wide (40px = GRID_SIZE)
 export const MAX_WORKERS_PER_NODE = 2; // max 2 workers actively mining any single 1-tile ore tile or gas vent
 export const MAX_WORKERS_PER_ORE_PILE = MAX_WORKERS_PER_NODE;
@@ -1050,6 +1052,8 @@ export interface Obstacle {
   ry: number;
   angle: number;
   seed: number;
+  propKind?: 'mesa' | 'peak' | 'boulderPile';
+  topVariant?: number;
 }
 
 export type OreDepletionStage = 'full' | 'mid' | 'low' | 'empty';

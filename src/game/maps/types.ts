@@ -84,6 +84,8 @@ export interface MapRoadCurve {
   }>;
 }
 
+export type ObstaclePropKind = 'mesa' | 'peak' | 'boulderPile';
+
 export interface MapMesaDef {
   x: number;
   y: number;
@@ -91,6 +93,8 @@ export interface MapMesaDef {
   ry: number;
   angle: number;
   seed: number;
+  propKind?: ObstaclePropKind;
+  topVariant?: number;
 }
 
 export interface MapGroveDef {

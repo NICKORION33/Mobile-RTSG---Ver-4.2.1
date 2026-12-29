@@ -16,6 +16,7 @@ import {
   traceRoadCurve,
 } from './mapLayout';
 import { getMapById, isPointInCliffWall, isPointOnRamp, sdRoundedRect } from './maps';
+import { getObstaclePropKind, getTerrainCatalogByCategory } from './maps/terrainCatalog';
 import { EnvSpriteKey, spriteBank } from './sprites';
 
 function seededRandom(seed: number): () => number {
@@ -1285,8 +1286,200 @@ function drawMergedRoadNetwork(
   }
 }
 
+const HIGHLAND_FLOWER_COLORS = ['#f5d04c', '#68b0f8', '#a78bfa', '#fb7185', '#f1f5f9'] as const;
+
+/** Draws a reusable mixed-height highland grass & meadow ground-covering patch. */
+function drawHighlandGrassPatch(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  seed: number,
+  heightTier: 'low' | 'medium' | 'tall'
+): void {
+  const rand = seededRandom(seed);
+  const sprite = spriteBank.getEnv('terrainGrassTall');
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rand() * Math.PI * 2);
+
+  // Soft mossy humus under-shadow grounding the blades naturally into soil
+  const baseR = (heightTier === 'tall' ? 44 : heightTier === 'medium' ? 32 : 22) * scale;
+  const under = ctx.createRadialGradient(0, 0, baseR * 0.1, 0, 0, baseR * 1.18);
+  under.addColorStop(0, heightTier === 'tall' ? 'rgba(34, 48, 24, 0.34)' : 'rgba(42, 56, 28, 0.24)');
+  under.addColorStop(1, 'rgba(42, 56, 28, 0)');
+  ctx.fillStyle = under;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, baseR * 1.18, baseR * 0.94, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (sprite) {
+    const dim = baseR * 2.1;
+    const w = sprite.aspect >= 1 ? dim : dim * sprite.aspect;
+    const h = sprite.aspect >= 1 ? dim / sprite.aspect : dim;
+    ctx.globalAlpha = heightTier === 'tall' ? 0.9 : heightTier === 'medium' ? 0.78 : 0.64;
+    ctx.drawImage(sprite.canvas, -w * 0.5, -h * 0.5, w, h);
+    ctx.globalAlpha = 1;
+  } else {
+    // Crisp procedural fallback blades of varied height & density
+    const count = heightTier === 'tall' ? 18 : heightTier === 'medium' ? 12 : 8;
+    for (let i = 0; i < count; i++) {
+      const a = rand() * Math.PI * 2;
+      const d = rand() * baseR * 0.72;
+      const bx = Math.cos(a) * d;
+      const by = Math.sin(a) * d;
+      const blen = (heightTier === 'tall' ? 12 : heightTier === 'medium' ? 8 : 5) * scale * (0.7 + rand() * 0.7);
+      const bang = a + (rand() - 0.5) * 0.9;
+      ctx.strokeStyle = rand() > 0.45 ? '#556e35' : rand() > 0.5 ? '#718442' : '#3a4e26';
+      ctx.lineWidth = (1.3 + rand() * 1.1) * scale;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(
+        bx + Math.cos(bang) * blen * 0.5,
+        by + Math.sin(bang) * blen * 0.5 - 2,
+        bx + Math.cos(bang) * blen,
+        by + Math.sin(bang) * blen
+      );
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/** Draws hardy alpine moss cushions & small cliff-ledge plants on rock walls/ledges. */
+function drawMossLedgePatch(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  seed: number,
+  withFern = true
+): void {
+  const rand = seededRandom(seed);
+  const sprite = withFern ? spriteBank.getEnv('terrainShrubMoss') : null;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rand() * Math.PI * 2);
+
+  if (sprite) {
+    const dim = 40 * scale;
+    const w = sprite.aspect >= 1 ? dim : dim * sprite.aspect;
+    const h = sprite.aspect >= 1 ? dim / sprite.aspect : dim;
+    ctx.globalAlpha = 0.88;
+    ctx.drawImage(sprite.canvas, -w * 0.5, -h * 0.5, w, h);
+    ctx.globalAlpha = 1;
+  } else {
+    // Organic dark olive/emerald moss pillows clinging to stone
+    const lobes = 4 + Math.floor(rand() * 3);
+    for (let i = 0; i < lobes; i++) {
+      const lx = (rand() - 0.5) * 14 * scale;
+      const ly = (rand() - 0.5) * 10 * scale;
+      const rx = (5 + rand() * 5) * scale;
+      const ry = (3.5 + rand() * 3.8) * scale;
+      ctx.fillStyle = rand() > 0.45 ? 'rgba(54, 78, 36, 0.72)' : 'rgba(72, 98, 44, 0.62)';
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, rx, ry, rand() * Math.PI, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (withFern) {
+      for (let f = 0; f < 3; f++) {
+        const fa = rand() * Math.PI * 2;
+        const fl = (7 + rand() * 5) * scale;
+        ctx.strokeStyle = 'rgba(88, 122, 54, 0.82)';
+        ctx.lineWidth = 1.4 * scale;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(fa) * fl, Math.sin(fa) * fl);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.restore();
+}
+
+/** Draws pretty multi-color highland flowering plant coverings in budding, half-bloom, or full-bloom stages. */
+function drawHighlandWildflowerPatch(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  seed: number,
+  bloomStage: 'bud' | 'halfBloom' | 'fullBloom',
+  accentColor?: string
+): void {
+  const rand = seededRandom(seed);
+  const sprite = spriteBank.getEnv('terrainWildflowers');
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rand() * Math.PI * 2);
+
+  if (sprite && bloomStage !== 'bud') {
+    const dim = (bloomStage === 'fullBloom' ? 50 : 38) * scale;
+    const w = sprite.aspect >= 1 ? dim : dim * sprite.aspect;
+    const h = sprite.aspect >= 1 ? dim / sprite.aspect : dim;
+    ctx.globalAlpha = bloomStage === 'fullBloom' ? 0.92 : 0.78;
+    ctx.drawImage(sprite.canvas, -w * 0.5, -h * 0.5, w, h);
+    ctx.globalAlpha = 1;
+  } else {
+    // Low dark-green foliage cushion base
+    const baseR = 15 * scale;
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(42, 68, 30, 0.74)' : 'rgba(58, 88, 38, 0.68)';
+      ctx.beginPath();
+      ctx.ellipse(
+        (rand() - 0.5) * baseR,
+        (rand() - 0.5) * baseR * 0.8,
+        (6 + rand() * 5) * scale,
+        (4 + rand() * 4) * scale,
+        rand() * Math.PI,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    }
+  }
+
+  // Crisp micro-blooms representing budding, half-open, and full-open stages
+  const color = accentColor ?? HIGHLAND_FLOWER_COLORS[Math.floor(rand() * HIGHLAND_FLOWER_COLORS.length)];
+  const bloomCount = bloomStage === 'fullBloom' ? 7 : bloomStage === 'halfBloom' ? 5 : 4;
+  for (let i = 0; i < bloomCount; i++) {
+    const a = rand() * Math.PI * 2;
+    const d = (2 + rand() * 14) * scale;
+    const fx = Math.cos(a) * d;
+    const fy = Math.sin(a) * d;
+    const br = (bloomStage === 'fullBloom' ? 2.5 : bloomStage === 'halfBloom' ? 1.9 : 1.2) * scale * (0.8 + rand() * 0.45);
+    ctx.fillStyle = 'rgba(20, 28, 16, 0.28)';
+    ctx.beginPath();
+    ctx.arc(fx + 0.8, fy + 1.0, br, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = color;
+    if (bloomStage === 'bud') {
+      ctx.beginPath();
+      ctx.arc(fx, fy, br, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const petals = bloomStage === 'fullBloom' ? 5 : 3;
+      for (let p = 0; p < petals; p++) {
+        const pa = (p / petals) * Math.PI * 2 + i;
+        ctx.beginPath();
+        ctx.arc(fx + Math.cos(pa) * br * 0.72, fy + Math.sin(pa) * br * 0.72, br * 0.65, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(fx, fy, br * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
 function drawMesaObstacle(ctx: CanvasRenderingContext2D, o: Obstacle): void {
   const rand = seededRandom(o.seed);
+  const propKind = getObstaclePropKind(o.propKind);
   ctx.save();
   ctx.translate(o.x, o.y);
   ctx.rotate(o.angle);
@@ -1443,10 +1636,119 @@ function drawMesaObstacle(ctx: CanvasRenderingContext2D, o: Obstacle): void {
     ctx.fill();
   }
 
+  // Use high-detail generated rock/boulder/peak sprites when decoded, keeping natural shadows & talus apron!
+  const spriteKey: EnvSpriteKey | null =
+    propKind === 'peak'
+      ? 'terrainPeakRidge'
+      : propKind === 'boulderPile'
+        ? 'terrainBoulderPile'
+        : 'terrainMesaMoss';
+  const envSprite = spriteKey ? spriteBank.getEnv(spriteKey) : null;
+
+  if (envSprite) {
+    // 1. Directional SE ground cast shadow matching map sunlight
+    const drawW = o.rx * (propKind === 'peak' ? 2.52 : propKind === 'boulderPile' ? 2.3 : 2.38);
+    const drawH = o.ry * (propKind === 'peak' ? 2.58 : propKind === 'boulderPile' ? 2.32 : 2.42);
+    for (const [mult, alpha, shift] of [
+      [1.06, 0.16, 22],
+      [0.98, 0.24, 14],
+    ] as const) {
+      ctx.fillStyle = `rgba(12, 16, 24, ${alpha})`;
+      ctx.beginPath();
+      ctx.ellipse(shX * shift, shY * shift, o.rx * mult * 1.06, o.ry * mult * 1.04, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Soft earthen scree & moss apron blending formation seamlessly into ground
+    const apron = ctx.createRadialGradient(0, 0, Math.min(o.rx, o.ry) * 0.55, 0, 0, Math.max(o.rx, o.ry) * 1.38);
+    apron.addColorStop(0, 'rgba(54, 48, 34, 0.52)');
+    apron.addColorStop(0.55, 'rgba(66, 62, 42, 0.24)');
+    apron.addColorStop(1, 'rgba(66, 62, 42, 0)');
+    ctx.fillStyle = apron;
+    ctx.beginPath();
+    ctx.ellipse(shX * 4, shY * 4, o.rx * 1.38, o.ry * 1.34, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. Draw high-res rock formation sprite slightly scaled to fit collision footprint generously
+    ctx.save();
+    if ((o.topVariant ?? 0) === 1) ctx.scale(-1, 1);
+    else if ((o.topVariant ?? 0) === 2) ctx.scale(1, -1);
+    ctx.drawImage(envSprite.canvas, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+    ctx.restore();
+
+    // 4. Scattered peripheral rubble stones & mossy ledge sprigs grounding the border
+    const rubbleCount = propKind === 'boulderPile' ? 16 : 22;
+    for (let i = 0; i < rubbleCount; i++) {
+      const a = rand() * Math.PI * 2;
+      const dist = 0.88 + rand() * 0.34;
+      const rx = Math.cos(a) * o.rx * dist;
+      const ry = Math.sin(a) * o.ry * dist;
+      drawAngularRockShard(ctx, rx, ry, 2.8 + rand() * 6.0, rand() * Math.PI * 2, rand, 0.82);
+    }
+    for (let i = 0; i < 4; i++) {
+      const a = rand() * Math.PI * 2;
+      drawMossLedgePatch(ctx, Math.cos(a) * o.rx * 0.92, Math.sin(a) * o.ry * 0.9, 0.62 + rand() * 0.38, o.seed + i * 31, i % 2 === 0);
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Fallback high-detail procedural stepped peak / mesa / boulder pile while sprites load
+  if (propKind === 'boulderPile') {
+    for (const [mult, alpha] of [
+      [1.08, 0.16],
+      [0.98, 0.28],
+    ] as const) {
+      ctx.fillStyle = `rgba(14, 17, 24, ${alpha})`;
+      tracePoly(basePts, mult, mult, shX * 14, shY * 14);
+      ctx.fill();
+    }
+    for (let i = 0; i < 11; i++) {
+      const a = (i / 11) * Math.PI * 2 + (rand() - 0.5) * 0.4;
+      const d = i < 3 ? rand() * 0.24 : 0.3 + rand() * 0.42;
+      const bx = Math.cos(a) * o.rx * d;
+      const by = Math.sin(a) * o.ry * d;
+      const r = (i < 3 ? 22 : 13) + rand() * 11;
+      drawAngularRockShard(ctx, bx, by, r, rand() * Math.PI * 2, rand, 0.95);
+    }
+    for (let i = 0; i < 4; i++) {
+      drawMossLedgePatch(ctx, (rand() - 0.5) * o.rx * 0.8, (rand() - 0.5) * o.ry * 0.8, 0.55 + rand() * 0.3, o.seed + i * 41, false);
+    }
+    ctx.restore();
+    return;
+  }
+
+  for (let i = 0; i < verts; i++) {
+    const idx = i;
+    const [px, py] = basePts[idx];
+    if (rand() > 0.72) {
+      drawMossLedgePatch(ctx, px * 0.88, py * 0.88, 0.52 + rand() * 0.36, o.seed + i * 17, i % 3 === 0);
+    }
+  }
+
   for (let i = 0; i < 5; i++) {
     const idx = Math.floor(rand() * verts);
     const [px, py] = basePts[idx];
     drawScrubTuft(ctx, px * 1.07, py * 1.07, 0.65 + rand() * 0.42, o.seed + i * 19, false);
+  }
+
+  // Pointed rocky summit ridge crest for 'peak' fallback
+  if (propKind === 'peak') {
+    const peakOx = lx * 18;
+    const peakOy = ly * 18;
+    const peakGrad = ctx.createRadialGradient(peakOx - 4, peakOy - 4, 2, peakOx, peakOy, Math.min(o.rx, o.ry) * 0.5);
+    peakGrad.addColorStop(0, '#c8b698');
+    peakGrad.addColorStop(0.55, '#7c6f5c');
+    peakGrad.addColorStop(1, 'rgba(60, 52, 42, 0)');
+    ctx.fillStyle = peakGrad;
+    ctx.beginPath();
+    ctx.moveTo(peakOx, peakOy - o.ry * 0.34);
+    ctx.lineTo(peakOx + o.rx * 0.32, peakOy + o.ry * 0.08);
+    ctx.lineTo(peakOx + o.rx * 0.08, peakOy + o.ry * 0.34);
+    ctx.lineTo(peakOx - o.rx * 0.28, peakOy + o.ry * 0.14);
+    ctx.closePath();
+    ctx.fill();
   }
 
   ctx.restore();
@@ -1805,10 +2107,11 @@ function samplePlateauContour(
       }
     }
 
-    // Organic craggy rock offset (stays tight so collision matches visual lip cleanly)
-    const n1 = (fbm2D(p.x * 0.011, p.y * 0.011, seed, 3) - 0.5) * 20;
-    const n2 = (valueNoise2D(p.x * 0.038, p.y * 0.038, seed + 77) - 0.5) * 8;
-    const disp = (n1 + n2) * rampBlend;
+    // Organic craggy rock offset (noticeably more irregular & natural while staying faithful to collision lip)
+    const n1 = (fbm2D(p.x * 0.0095, p.y * 0.0095, seed, 4) - 0.5) * 30;
+    const n2 = (valueNoise2D(p.x * 0.032, p.y * 0.032, seed + 77) - 0.5) * 14;
+    const n3 = (valueNoise2D(p.x * 0.075, p.y * 0.075, seed + 191) - 0.5) * 6;
+    const disp = (n1 + n2 + n3) * rampBlend;
     out.push({
       x: p.x + p.nx * disp,
       y: p.y + p.ny * disp,
@@ -1970,6 +2273,14 @@ function drawElevationPlateau(
         const ry = lerp(ayTop, byTop, u) + (lerp(ayBot, byBot, u) - lerp(ayTop, byTop, u)) * t;
         drawRockWallTexturePatch(ctx, rx, ry, edx, edy, 0.65 + rand() * 0.55, lightDot + faceJitter, rand);
       }
+      // Clinging alpine moss & tiny hardy plants tucked on shaded rocky cliff faces
+      if (rand() > 0.66) {
+        const t = 0.15 + rand() * 0.65;
+        const u = 0.15 + rand() * 0.7;
+        const mx = lerp(axTop, bxTop, u) + (lerp(axBot, bxBot, u) - lerp(axTop, bxTop, u)) * t;
+        const my = lerp(ayTop, byTop, u) + (lerp(ayBot, byBot, u) - lerp(ayTop, byTop, u)) * t;
+        drawMossLedgePatch(ctx, mx, my, 0.42 + rand() * 0.36, i * 43 + 9, rand() > 0.48);
+      }
     }
   }
 
@@ -2086,8 +2397,12 @@ function drawElevationPlateau(
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
-    if (!a.onRamp && rand() > 0.84) {
-      drawScrubTuft(ctx, a.x - a.nx * 7, a.y - a.ny * 7, 0.48 + rand() * 0.38, i * 19 + 5, false);
+    if (!a.onRamp && rand() > 0.80) {
+      if (rand() > 0.45) {
+        drawMossLedgePatch(ctx, a.x - a.nx * 5, a.y - a.ny * 5, 0.45 + rand() * 0.34, i * 29 + 13, rand() > 0.42);
+      } else {
+        drawScrubTuft(ctx, a.x - a.nx * 7, a.y - a.ny * 7, 0.48 + rand() * 0.38, i * 19 + 5, false);
+      }
     }
   }
 
@@ -2466,15 +2781,26 @@ function drawNaturalRamp(
           0.74
         );
       }
-      if (i > 0 && i < segs && rand() > 0.68) {
-        drawScrubTuft(
-          ctx,
-          outerPts[i].x + (rand() - 0.5) * 6,
-          outerPts[i].y + side * (4 + rand() * 5),
-          0.36 + rand() * 0.24,
-          i * 31 + (side === 1 ? 11 : 7),
-          false
-        );
+      if (i > 0 && i < segs && rand() > 0.56) {
+        if (rand() > 0.42) {
+          drawMossLedgePatch(
+            ctx,
+            outerPts[i].x + (rand() - 0.5) * 6,
+            outerPts[i].y + side * (3 + rand() * 5),
+            0.38 + rand() * 0.28,
+            i * 37 + (side === 1 ? 17 : 5),
+            rand() > 0.5
+          );
+        } else {
+          drawScrubTuft(
+            ctx,
+            outerPts[i].x + (rand() - 0.5) * 6,
+            outerPts[i].y + side * (4 + rand() * 5),
+            0.36 + rand() * 0.24,
+            i * 31 + (side === 1 ? 11 : 7),
+            false
+          );
+        }
       }
     }
   }
@@ -2657,6 +2983,18 @@ function drawCliffWall(
         0.65 + rand() * 0.5,
         rDot,
         rand
+      );
+    }
+    // Alpine moss cushions & tiny hardy ledge plants clinging along cliff walls
+    if (rand() > 0.52) {
+      const mSide = rand() > 0.5 ? lMidA : rMidA;
+      drawMossLedgePatch(
+        ctx,
+        mSide.x + (rand() - 0.5) * 8,
+        mSide.y + (rand() - 0.5) * 6,
+        0.44 + rand() * 0.36,
+        (w.seed ?? 101) * 19 + i * 29,
+        rand() > 0.45
       );
     }
   }
@@ -3191,7 +3529,54 @@ export function buildStaticTerrain(
     }
   }
 
-  // 12. Grand layered sandstone canyon mesas (obstacles)
+  // 11.5 Lush Highland Basin mixed-height grass cover & colorful wildflowers (catalog-driven, zero base/road clutter!)
+  if (mapDef.theme === 'highland') {
+    const grassCatalog = getTerrainCatalogByCategory('grassTuft')[0];
+    const flowerCatalog = getTerrainCatalogByCategory('wildflower')[0];
+    const floraRand = seededRandom(8849);
+    const grassCount = 340;
+    for (let i = 0; i < grassCount; i++) {
+      const x = 90 + floraRand() * (WORLD_WIDTH - 180);
+      const y = 90 + floraRand() * (WORLD_HEIGHT - 180);
+      if (distToRiverPoly(state, x, y) < 104) continue;
+      if (distToNearestRoad(x, y, mapDef.roads) < 82) continue;
+      if (mapDef.baseSites.some((s) => Math.hypot(x - s.x, y - s.y) < 280)) continue;
+      if (isPointInCliffWall(state, x, y, 24)) continue;
+      if (isPointOnRamp(state, x, y, 24)) continue;
+      if (state.obstacles.some((ob) => Math.hypot(x - ob.x, y - ob.y) < Math.max(ob.rx, ob.ry) + 18)) continue;
+
+      const vRoll = floraRand();
+      const tier: 'low' | 'medium' | 'tall' =
+        vRoll < 0.42 ? 'low' : vRoll < 0.78 ? 'medium' : 'tall';
+      const variant = grassCatalog?.variants.find((v) => v.heightLevel === tier);
+      const scMin = variant ? variant.scaleRange[0] : 0.4;
+      const scMax = variant ? variant.scaleRange[1] : 1.0;
+      const sc = scMin + floraRand() * (scMax - scMin);
+      drawHighlandGrassPatch(ctx, x, y, sc, 12000 + i * 17, tier);
+    }
+
+    const flowerCount = 190;
+    for (let i = 0; i < flowerCount; i++) {
+      const x = 100 + floraRand() * (WORLD_WIDTH - 200);
+      const y = 100 + floraRand() * (WORLD_HEIGHT - 200);
+      if (distToRiverPoly(state, x, y) < 112) continue;
+      if (distToNearestRoad(x, y, mapDef.roads) < 92) continue;
+      if (mapDef.baseSites.some((s) => Math.hypot(x - s.x, y - s.y) < 300)) continue;
+      if (isPointInCliffWall(state, x, y, 28)) continue;
+      if (isPointOnRamp(state, x, y, 28)) continue;
+      if (state.obstacles.some((ob) => Math.hypot(x - ob.x, y - ob.y) < Math.max(ob.rx, ob.ry) + 22)) continue;
+
+      const variants = flowerCatalog?.variants ?? [];
+      const chosen = variants.length > 0 ? variants[Math.floor(floraRand() * variants.length)] : undefined;
+      const stage = chosen?.bloomStage ?? (floraRand() < 0.25 ? 'bud' : floraRand() < 0.6 ? 'halfBloom' : 'fullBloom');
+      const sc = chosen
+        ? chosen.scaleRange[0] + floraRand() * (chosen.scaleRange[1] - chosen.scaleRange[0])
+        : 0.28 + floraRand() * 0.22;
+      drawHighlandWildflowerPatch(ctx, x, y, sc * 2.15, 22000 + i * 23, stage, chosen?.colorAccent);
+    }
+  }
+
+  // 12. Grand layered raised peaks, stepped mossy outcrops & impassable boulder piles (obstacles)
   for (const o of state.obstacles) {
     drawMesaObstacle(ctx, o);
   }

@@ -152,6 +152,7 @@ export class RtsRenderer {
   private stampedFogKeys: Set<string> = new Set();
   private terrainBuilt = false;
   private terrainMapId = '';
+  private terrainSpriteMask = 0;
   private riverCache: RiverCache = { samples: [], totalLength: 0, bridges: [] };
   private particles: Particle[] = [];
   private particleCursor = 0;
@@ -229,9 +230,23 @@ export class RtsRenderer {
   }
 
   private ensureTerrain(state: GameState): void {
-    if (this.terrainBuilt && this.terrainMapId === state.mapId) return;
+    let mask = 0;
+    if (spriteBank.getEnv('terrainPeakRidge')) mask |= 1;
+    if (spriteBank.getEnv('terrainMesaMoss')) mask |= 2;
+    if (spriteBank.getEnv('terrainBoulderPile')) mask |= 4;
+    if (spriteBank.getEnv('terrainGrassTall')) mask |= 8;
+    if (spriteBank.getEnv('terrainWildflowers')) mask |= 16;
+    if (spriteBank.getEnv('terrainShrubMoss')) mask |= 32;
+    const allReady = mask === 63;
+    if (this.terrainBuilt && this.terrainMapId === state.mapId) {
+      // Only rebuild once after the initial bake when ALL 6 terrain sprites have finished decoding
+      if (!allReady || this.terrainSpriteMask === 63) {
+        return;
+      }
+    }
     this.terrainBuilt = true;
     this.terrainMapId = state.mapId;
+    this.terrainSpriteMask = mask;
     this.riverCache = buildStaticTerrain(this.terrainCanvas, state);
   }
 

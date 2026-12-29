@@ -26,6 +26,8 @@ import {
   FxEvent,
   GameState,
   GRID_SIZE,
+  HIGH_GROUND_ATTACK_BONUS,
+  HIGH_GROUND_SIGHT_BONUS,
   IDLE_ENGAGE_RANGE_BONUS,
   MAX_QUEUE_SIZE,
   MAX_SUPPLY_CAP,
@@ -102,8 +104,10 @@ import {
   MapRoadCurve,
   findContainingRamp,
   getCliffWallPush,
+  getElevationAt,
   getMapById,
   getRampCenteringPush,
+  hasLineOfSight,
   isElevationTransitionAllowed,
   isFootprintElevationValid,
   isPointInCliffWall,
@@ -370,6 +374,8 @@ export function createInitialState(
       ry: m.ry,
       angle: m.angle,
       seed: m.seed,
+      propKind: m.propKind,
+      topVariant: m.topVariant,
     });
   }
 
@@ -894,6 +900,22 @@ export function getUnitEffectiveRange(u: Unit): number {
   return base;
 }
 
+/** Returns weapon range including the +1 tile (+40px) high-ground bonus when firing down onto lower ground. */
+export function getUnitEffectiveRangeAgainst(
+  state: GameState,
+  u: Unit,
+  targetX: number,
+  targetY: number
+): number {
+  const base = getUnitEffectiveRange(u);
+  if (UNIT_SPECS[u.kind].isFlying) return base;
+  const attackerElev = getElevationAt(state, u.x, u.y);
+  if (attackerElev > 0 && getElevationAt(state, targetX, targetY) < attackerElev) {
+    return base + HIGH_GROUND_ATTACK_BONUS;
+  }
+  return base;
+}
+
 export function getUnitEffectiveSight(u: Unit): number {
   const base = UNIT_SPECS[u.kind].sight;
   if (u.kind === 'siege' && u.siegeMode === 'siege') return base * SIEGE_SIGHT_MULT;
@@ -1015,6 +1037,7 @@ export function isPointVisibleToFaction(
   x: number,
   y: number
 ): boolean {
+  const targetElev = getElevationAt(state, x, y);
   for (const scan of state.satScans) {
     if (scan.faction === faction && scan.timer > 0) {
       if (distSq(x, y, scan.x, scan.y) <= scan.radius * scan.radius) return true;
@@ -1022,6 +1045,9 @@ export function isPointVisibleToFaction(
   }
   for (const b of state.buildings) {
     if (b.faction !== faction) continue;
+    const selfHalo = BUILDING_SPECS[b.kind].radius + 48;
+    const d2 = distSq(x, y, b.x, b.y);
+    if (d2 <= selfHalo * selfHalo) return true;
     const baseSight =
       b.kind === 'command'
         ? CC_VISION_RADIUS
@@ -1036,13 +1062,20 @@ export function isPointVisibleToFaction(
                 : b.kind === 'heliport'
                   ? 310
                   : 230;
-    const sight = b.complete ? baseSight : baseSight * 0.72;
-    if (distSq(x, y, b.x, b.y) <= sight * sight) return true;
+    const sightBase = b.complete ? baseSight : baseSight * 0.72;
+    const bElev = getElevationAt(state, b.x, b.y);
+    const sight = bElev > targetElev ? sightBase + HIGH_GROUND_SIGHT_BONUS : sightBase;
+    if (d2 <= sight * sight && hasLineOfSight(state, b.x, b.y, x, y, false)) return true;
   }
   for (const u of state.units) {
     if (u.faction !== faction) continue;
-    const sight = getUnitEffectiveSight(u);
-    if (distSq(x, y, u.x, u.y) <= sight * sight) return true;
+    const isFlying = Boolean(UNIT_SPECS[u.kind].isFlying);
+    const sightBase = getUnitEffectiveSight(u);
+    const uElev = isFlying ? 1 : getElevationAt(state, u.x, u.y);
+    const sight = !isFlying && uElev > targetElev ? sightBase + HIGH_GROUND_SIGHT_BONUS : sightBase;
+    if (distSq(x, y, u.x, u.y) <= sight * sight && hasLineOfSight(state, u.x, u.y, x, y, isFlying)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1239,7 +1272,9 @@ export function findBestUnderSaturatedResource(
   x: number,
   y: number,
   maxPerNode?: number,
-  excludeUnitId?: number
+  excludeUnitId?: number,
+  allowedResourceIds?: ReadonlySet<number>,
+  maxDistance?: number
 ): ResourceNode | undefined {
   const cap = maxPerNode ?? getMaxWorkersForResource(kind);
   const myCcs = state.buildings.filter(
@@ -1252,9 +1287,11 @@ export function findBestUnderSaturatedResource(
 
   for (const r of state.resources) {
     if (r.kind !== kind || r.amount <= 0) continue;
+    if (allowedResourceIds && !allowedResourceIds.has(r.id)) continue;
     const assigned = countAssignedGatherers(state, r.id, faction, excludeUnitId);
     if (assigned >= cap) continue;
     const d = Math.hypot(x - r.x, y - r.y);
+    if (maxDistance !== undefined && d > maxDistance) continue;
     // Slight preference for empty nodes over 1-worker nodes at equal distance
     const score = d + assigned * 90;
     if (score < bestAnyScore) {
@@ -1443,8 +1480,19 @@ function resumeWorkerMining(state: GameState, u: Unit): boolean {
     return true;
   }
   if (res) {
-    const nextNode = findNearestResource(state, res.kind, u.x, u.y);
-    if (nextNode) {
+    // Only auto-seek immediately adjacent visible patches in the same cluster (never across unexplored map!)
+    const nextNode = findBestUnderSaturatedResource(
+      state,
+      u.faction,
+      res.kind,
+      u.x,
+      u.y,
+      getMaxWorkersForResource(res.kind),
+      u.id,
+      undefined,
+      180
+    );
+    if (nextNode && isPointVisibleToFaction(state, u.faction, nextNode.x, nextNode.y)) {
       assignGather(state, u, nextNode.id);
       clearUnitPath(u);
       return true;
@@ -1967,22 +2015,8 @@ export function applyCommand(
         w.respondPos = null;
         w.respondTimer = 0;
         clearUnitPath(w);
-        // Enforce per-resource worker cap (8 around 1-tile ore pile, 2 per gas vent)
-        const maxForNode = getMaxWorkersForResource(res.kind);
-        let targetResId = res.id;
-        if (countAssignedGatherers(state, res.id, faction, w.id) >= maxForNode) {
-          const alt = findBestUnderSaturatedResource(
-            state,
-            faction,
-            res.kind,
-            res.x,
-            res.y,
-            maxForNode,
-            w.id
-          );
-          if (alt) targetResId = alt.id;
-        }
-        assignGather(state, w, targetResId);
+        // Never auto-redirect off a saturated node: workers wait their turn at the assigned ore patch or gas vent
+        assignGather(state, w, res.id);
       }
       events.push({
         type: 'orderPing',
@@ -3571,11 +3605,20 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
     if (u.order === 'gather') {
       const res = u.targetId !== null ? findResource(state, u.targetId) : undefined;
       if (!res || res.amount <= 0) {
-        // Seek nearest under-saturated deposit of same type near owned CCs
-        const fallback = res
-          ? findBestUnderSaturatedResource(state, u.faction, res.kind, u.x, u.y, getMaxWorkersForResource(res.kind), u.id)
-          : findBestUnderSaturatedResource(state, u.faction, 'ore', u.x, u.y, getMaxWorkersForResource('ore'), u.id);
-        if (fallback) {
+        // When depleted, only auto-move to an immediately visible adjacent deposit within 180px (no map-wide omniscience)
+        const seekKind: ResourceKind = res ? res.kind : 'ore';
+        const fallback = findBestUnderSaturatedResource(
+          state,
+          u.faction,
+          seekKind,
+          u.x,
+          u.y,
+          getMaxWorkersForResource(seekKind),
+          u.id,
+          undefined,
+          180
+        );
+        if (fallback && isPointVisibleToFaction(state, u.faction, fallback.x, fallback.y)) {
           u.lastResourceId = fallback.id;
           u.targetId = fallback.id;
           u.targetX = fallback.x;
@@ -3595,32 +3638,37 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
         const edge = getNearestExteriorPoint(u.x, u.y, res.x, res.y, res.radius, spec.radius, 4);
         steerUnitToward(state, u, edge.x, edge.y, dt, null);
       } else {
-        // Enforce per-resource active miner cap (8 around 1-tile ore pile, 2 per gas vent)
+        // Enforce strict 2-worker active miner cap per ore patch & gas vent.
+        // Excess workers wait idly right beside the node; closest waiting worker claims the next open slot.
         const maxForNode = getMaxWorkersForResource(res.kind);
-        if (!u.isMining && countActivelyMining(state, res.id, u.id) >= maxForNode) {
-          const alt = findBestUnderSaturatedResource(
-            state,
-            u.faction,
-            res.kind,
-            res.x,
-            res.y,
-            maxForNode,
-            u.id
-          );
-          if (alt && alt.id !== res.id) {
-            u.lastResourceId = alt.id;
-            u.targetId = alt.id;
-            u.targetX = alt.x;
-            u.targetY = alt.y;
-            u.mineProgress = 0;
+        if (!u.isMining) {
+          const activeCount = countActivelyMining(state, res.id, u.id);
+          const freeSlots = maxForNode - activeCount;
+          let canStart = freeSlots > 0;
+          if (canStart) {
+            const myDist2 = distSq(u.x, u.y, res.x, res.y);
+            const waitRange = res.radius + spec.radius + 12;
+            const waitRange2 = waitRange * waitRange;
+            let closerWaiting = 0;
+            for (const other of state.units) {
+              if (other.id === u.id || other.kind !== 'worker' || other.order !== 'gather') continue;
+              if (other.targetId !== res.id || other.isMining) continue;
+              const od2 = distSq(other.x, other.y, res.x, res.y);
+              if (od2 > waitRange2) continue;
+              if (od2 < myDist2 - 0.5 || (Math.abs(od2 - myDist2) <= 0.5 && other.id < u.id)) {
+                closerWaiting++;
+              }
+            }
+            if (closerWaiting >= freeSlots) canStart = false;
+          }
+          if (!canStart) {
+            u.vx = 0;
+            u.vy = 0;
             u.isMining = false;
+            const face = Math.atan2(res.y - u.y, res.x - u.x);
+            u.angle += angleDiff(u.angle, face) * Math.min(1, dt * 6);
             continue;
           }
-          // All nodes saturated: hold just outside side instead of exceeding active mining cap
-          u.vx = 0;
-          u.vy = 0;
-          u.isMining = false;
-          continue;
         }
         // Mining in progress (directly touching the side of the 1-tile ore patch / gas vent)
         u.vx = 0;
@@ -3727,28 +3775,28 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
         }
         u.carryKind = null;
         u.carryAmount = 0;
-        // Return to same resource node if still active & not over-saturated; otherwise reassign cleanly
+        // Return strictly to the same resource node if it still has ore/gas (queues & waits if saturated).
+        // If depleted, only auto-shift to an immediately visible adjacent patch within 180px.
         const prev = u.lastResourceId !== null ? findResource(state, u.lastResourceId) : undefined;
-        const prevMax = prev ? getMaxWorkersForResource(prev.kind) : MAX_WORKERS_PER_NODE;
-        const prevOverCap =
-          prev !== undefined &&
-          countAssignedGatherers(state, prev.id, u.faction, u.id) >= prevMax;
-        if (prev && prev.amount > 0 && !prevOverCap) {
+        if (prev && prev.amount > 0) {
           u.order = 'gather';
           u.targetId = prev.id;
           u.targetX = prev.x;
           u.targetY = prev.y;
         } else if (prev) {
+          const prevMax = getMaxWorkersForResource(prev.kind);
           const nextNode = findBestUnderSaturatedResource(
             state,
             u.faction,
             prev.kind,
-            u.x,
-            u.y,
+            prev.x,
+            prev.y,
             prevMax,
-            u.id
+            u.id,
+            undefined,
+            180
           );
-          if (nextNode) {
+          if (nextNode && isPointVisibleToFaction(state, u.faction, nextNode.x, nextNode.y)) {
             u.lastResourceId = nextNode.id;
             u.order = 'gather';
             u.targetId = nextNode.id;
@@ -4183,16 +4231,19 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
       }
       const d = dist(u.x, u.y, target.x, target.y);
       const aimAngle = Math.atan2(target.y - u.y, target.x - u.x);
-      const effRange = getUnitEffectiveRange(u);
+      const effRange = getUnitEffectiveRangeAgainst(state, u, target.x, target.y);
       const isSieged = u.kind === 'siege' && u.siegeMode === 'siege';
-      const canSeeTarget = !isSieged || isPointVisibleToFaction(state, u.faction, target.x, target.y);
+      const hasLoS = isSieged ? true : hasLineOfSight(state, u.x, u.y, target.x, target.y, Boolean(spec.isFlying));
+      const canSeeTarget = isSieged
+        ? isPointVisibleToFaction(state, u.faction, target.x, target.y)
+        : hasLoS;
       if (isSieged && (!canSeeTarget || d > effRange + target.radius)) {
         u.vx = 0;
         u.vy = 0;
         u.turretAngle += angleDiff(u.turretAngle, aimAngle) * Math.min(1, dt * 6);
         u.order = 'idle';
         u.targetId = null;
-      } else if (d > effRange + target.radius) {
+      } else if (!hasLoS || d > effRange + target.radius) {
         steerUnitToward(state, u, target.x, target.y, dt);
         u.turretAngle += angleDiff(u.turretAngle, aimAngle) * Math.min(1, dt * 7);
       } else {
@@ -4252,11 +4303,14 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
       u.vy = 0;
       if (u.kind !== 'worker' && u.kind !== 'truck' && spec.damage > 0) {
         const isSieged = u.kind === 'siege' && u.siegeMode === 'siege';
-        const effRange = getUnitEffectiveRange(u);
-        const enemy = findNearestEnemy(state, u.faction, u.x, u.y, effRange, isSieged, Boolean(spec.canTargetAir));
+        const baseEffRange = getUnitEffectiveRange(u);
+        const hgExtra = !spec.isFlying && getElevationAt(state, u.x, u.y) > 0 ? HIGH_GROUND_ATTACK_BONUS : 0;
+        const enemy = findNearestEnemy(state, u.faction, u.x, u.y, baseEffRange + hgExtra, isSieged, Boolean(spec.canTargetAir));
         if (enemy) {
+          const effRange = getUnitEffectiveRangeAgainst(state, u, enemy.x, enemy.y);
+          const hasLoS = isSieged ? true : hasLineOfSight(state, u.x, u.y, enemy.x, enemy.y, Boolean(spec.isFlying));
           const d = dist(u.x, u.y, enemy.x, enemy.y);
-          if (d <= effRange + enemy.radius) {
+          if (hasLoS && d <= effRange + enemy.radius) {
             const aimAngle = Math.atan2(enemy.y - u.y, enemy.x - u.x);
             u.turretAngle += angleDiff(u.turretAngle, aimAngle) * Math.min(1, dt * 9);
             if (u.kind === 'buggy') {
@@ -4468,12 +4522,13 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
         }
       }
       const isSieged = u.kind === 'siege' && u.siegeMode === 'siege';
-      const effRange = getUnitEffectiveRange(u);
-      const effSight = getUnitEffectiveSight(u);
+      const baseEffRange = getUnitEffectiveRange(u);
+      const hgExtra = !spec.isFlying && getElevationAt(state, u.x, u.y) > 0 ? HIGH_GROUND_ATTACK_BONUS : 0;
+      const effSight = getUnitEffectiveSight(u) + (hgExtra > 0 ? HIGH_GROUND_SIGHT_BONUS : 0);
       const scanRange = isSieged
-        ? effRange
+        ? baseEffRange + hgExtra
         : u.order === 'idle'
-          ? Math.max(effRange + IDLE_ENGAGE_RANGE_BONUS, effSight * 0.95)
+          ? Math.max(baseEffRange + hgExtra + IDLE_ENGAGE_RANGE_BONUS, effSight * 0.95)
           : effSight;
       let enemy =
         u.kind === 'truck' || spec.damage <= 0
@@ -4495,9 +4550,11 @@ export function stepSimulation(state: GameState, rawDt: number): FxEvent[] {
         }
       }
       if (enemy && u.kind !== 'worker' && u.kind !== 'truck' && spec.damage > 0) {
+        const effRange = getUnitEffectiveRangeAgainst(state, u, enemy.x, enemy.y);
+        const hasLoS = isSieged ? true : hasLineOfSight(state, u.x, u.y, enemy.x, enemy.y, Boolean(spec.isFlying));
         const d = dist(u.x, u.y, enemy.x, enemy.y);
         const aimAngle = Math.atan2(enemy.y - u.y, enemy.x - u.x);
-        if (d <= effRange + enemy.radius) {
+        if (hasLoS && d <= effRange + enemy.radius) {
           u.vx = 0;
           u.vy = 0;
           u.turretAngle += angleDiff(u.turretAngle, aimAngle) * Math.min(1, dt * 9);
